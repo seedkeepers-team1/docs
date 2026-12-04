@@ -1,0 +1,168 @@
+# Seedkeepers Sprint I demo
+
+Goal: an authenticated member reserves seed packets without overselling stock, and Transaction receives the reservation event and ignores duplicates.
+
+GitHub: https://github.com/seedkeepers-team1  
+Jira: https://loganreddell.atlassian.net/browse/SK  
+Initial verification: Logan Reddell, December 4, 2026, on synchronized local clones.  
+Independent fresh-clone runner: Athena Yan (pending; record date, tested revisions and outcome after the run).
+
+## 1. Start the system
+
+Install JDK 21, Git, HTTPie and Docker Desktop (Linux containers, at least 4 CPUs and 6 GB RAM). Start Docker Desktop. Stop conflicting Polar containers or other services occupying the required ports. In an administrator PowerShell, add `127.0.0.1 keycloak` to `C:\Windows\System32\drivers\etc\hosts` only if absent; resolve any conflicting entry first.
+
+In ordinary PowerShell, clone into a new directory:
+
+```powershell
+$root = Join-Path $HOME ('Seedkeepers-demo-' + (Get-Date -Format yyyyMMddHHmmss))
+New-Item -ItemType Directory $root
+Set-Location $root
+foreach ($repo in @('docs','seedkeepers-deployment','catalog-service','transaction-service','germination-service','edge-service')) {
+    git clone "https://github.com/seedkeepers-team1/$repo.git"
+    if ($LASTEXITCODE -ne 0) { throw "Clone failed: $repo" }
+    git -C $repo rev-parse HEAD
+}
+$root
+Set-Location "$root\seedkeepers-deployment\docker"
+docker compose up -d
+docker compose ps
+docker exec postgres psql -U user -c '\l'
+docker exec redis redis-cli ping
+Invoke-RestMethod 'http://keycloak:8080/realms/Seedkeepers/.well-known/openid-configuration' | Select-Object issuer
+```
+
+Expect four running containers, databases `catalog`, `transaction`, `germination`, Redis `PONG` and issuer `http://keycloak:8080/realms/Seedkeepers`. If Keycloak is still starting, retry discovery. The demo requires fresh fixtures. If reusing old disposable Seedkeepers data, stop the apps, verify the Compose project, and run `docker compose down -v` then `docker compose up -d` in its docker directory **only if its data can safely be deleted**.
+
+Open four PowerShell terminals. In each, set `$root` to the path printed above. Run the following block separately with one of `catalog-service`, `transaction-service`, `germination-service`, `edge-service` as `$repo`:
+
+```powershell
+$root = Read-Host 'Fresh clone root path'
+$repo = Read-Host 'Service repository name'
+Set-Location "$root\$repo"
+$env:JAVA_TOOL_OPTIONS = '-Duser.timezone=UTC'
+.\gradlew.bat bootRun
+```
+
+The UTC option avoids a Windows/PostgreSQL timezone compatibility issue. Leave the applications running. In a fifth terminal:
+
+```powershell
+foreach ($port in @(9000,9001,9002,9003)) {
+    http GET ":$port/actuator/health/readiness"
+}
+```
+
+Expect HTTP 200 and `UP` on every port (Edge 9000, Catalog 9001, Transaction 9002, Germination 9003).
+
+## 2. Login through Edge
+
+In a private browser window, visit http://localhost:9000/user (expect 401). Visit http://localhost:9000/oauth2/authorization/keycloak and log in as `maya` / `password`. Open these URLs:
+
+- http://localhost:9000/user
+- http://localhost:9000/catalog/whoami
+- http://localhost:9000/transaction/whoami
+- http://localhost:9000/germination/whoami
+
+Expect 200 and the correct username and member role for every response. Repeat in an independent browser profile or different browser as `lena` / `password`, expecting the librarian role. The credentials are development-only.
+
+## 3. Browse lots through Edge
+
+In both authenticated sessions, open http://localhost:9000/catalog/lots. Expect 200, Black Krim tomato (ID 2, one packet) followed by Cherokee Purple tomato (ID 1, five packets). The empty Moon and Stars watermelon lot (ID 3) is excluded. Without authentication, expect 401.
+
+## 4. Reserve packets and check errors
+
+In the test terminal, obtain development tokens (repeat when they expire after five minutes):
+
+```powershell
+$tokenUri = 'http://keycloak:8080/realms/Seedkeepers/protocol/openid-connect/token'
+$MEMBER_TOKEN = (Invoke-RestMethod -Method Post -Uri $tokenUri -ContentType 'application/x-www-form-urlencoded' -Body @{grant_type='password';client_id='seedkeepers-test';username='maya';password='password'}).access_token
+$LIBRARIAN_TOKEN = (Invoke-RestMethod -Method Post -Uri $tokenUri -ContentType 'application/x-www-form-urlencoded' -Body @{grant_type='password';client_id='seedkeepers-test';username='lena';password='password'}).access_token
+```
+
+Use direct bearer-token requests for writes so Edge's browser CSRF protection stays enabled. Before reserving, open http://localhost:15672 (user/password), select Queues and Streams and verify that `seed-packets-reserved.transaction-service` exists. Check stock and reservations:
+
+```powershell
+docker exec postgres psql -U user -d catalog -c 'SELECT * FROM lot ORDER BY id;'
+docker exec postgres psql -U user -d catalog -c 'SELECT * FROM reservation;'
+```
+
+Initial stock is 5, 1, 0 by lot ID; reservations are empty. Run the following in order:
+
+```powershell
+# 201: reserve two packets; lot 1 now has three
+http POST :9001/lots/1/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=2 growingPlan="Home garden"
+# 409: insufficient stock
+http POST :9001/lots/1/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=4 growingPlan="Home garden"
+# 409: empty lot
+http POST :9001/lots/3/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=1 growingPlan="Home garden"
+# 404: unknown lot
+http POST :9001/lots/999/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=1 growingPlan="Home garden"
+# 400: zero, negative, fractional or missing quantity; missing growing plan
+http POST :9001/lots/1/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=0 growingPlan="Home garden"
+http POST :9001/lots/1/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=-1 growingPlan="Home garden"
+http POST :9001/lots/1/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=1.5 growingPlan="Home garden"
+http POST :9001/lots/1/reservations "Authorization: Bearer $MEMBER_TOKEN" growingPlan="Home garden"
+http POST :9001/lots/1/reservations "Authorization: Bearer $MEMBER_TOKEN" packets:=1
+# 401: anonymous; 403: wrong role
+http POST :9001/lots/1/reservations packets:=1 growingPlan="Home garden"
+http POST :9001/lots/1/reservations "Authorization: Bearer $LIBRARIAN_TOKEN" packets:=1 growingPlan="Home garden"
+```
+
+The successful response contains the token subject as member ID. Expect `application/problem+json` for 400, 404 and 409. Repeat the SQL queries above; stock must be 3, 1, 0 and exactly one reservation must exist. No rejected request changes inventory or creates a reservation.
+
+## 5. Event and duplicate handling
+
+Catalog logs `Published SeedPacketsReserved` and Transaction logs `SeedPacketsReserved received` for the successful reservation. Inspect the processed-event marker:
+
+```powershell
+docker exec postgres psql -U user -d transaction -c 'SELECT * FROM processed_event;'
+```
+
+Expect one row. Copy the actual values from the received event log into this JSON shape (replace every example value with the current run's values):
+
+```json
+{"eventId":"<actual UUID>","reservationId":1,"lotId":1,"memberId":"<actual subject>","packets":2,"reservedAt":"<actual ISO timestamp>"}
+```
+
+In RabbitMQ management, choose Queues and Streams > `seed-packets-reserved.transaction-service` > Publish message. Set `content_type` to `application/json`, paste the identical event JSON into Payload and publish. Transaction must log `Duplicate event <UUID>: ignored`. Repeat the SQL query: the same single row and timestamp remain. See [contracts.md](contracts.md) for the dual-write limitation.
+
+## 6. Redis, rate limiting and logout
+
+While authenticated, visit a routed endpoint and run:
+
+```powershell
+docker exec redis redis-cli keys '*'
+```
+
+Expect session keys under `seedkeepers:edge` and rate-limit keys. Stop only Edge with Ctrl+C and restart it with `.\gradlew.bat bootRun` (run `./gradlew` on Unix). Revisit `/user` and `/catalog/whoami` in the same browser before the session expires: authentication and token relay must persist.
+
+Open browser DevTools Console on the authenticated localhost:9000 origin and execute:
+
+```javascript
+Promise.all(Array.from({length: 40}, () => fetch('/catalog/whoami').then(r => r.status))).then(console.log)
+```
+
+Expect some 200 and some 429 responses. Repeat for the other role using its own browser session; Redis shows distinct principal buckets. If necessary allow the bucket to refill and retry. Visit http://localhost:9000/logout and submit the logout form; `/user` returns 401, and visiting the login URL again requires Keycloak authentication. Keep CSRF enabled.
+
+## 7. Builds and sprint review
+
+Stop all four applications (Ctrl+C) but leave Docker running. Set `$root` to the printed clone path in the test terminal:
+
+```powershell
+$root = Read-Host 'Fresh clone root path'
+$env:JAVA_TOOL_OPTIONS = '-Duser.timezone=UTC'
+foreach ($repo in @('catalog-service','transaction-service','germination-service','edge-service')) {
+    Set-Location "$root\$repo"
+    .\gradlew.bat clean build
+    if ($LASTEXITCODE -ne 0) { throw "Build failed: $repo" }
+}
+```
+
+Expect all four builds to succeed, including PostgreSQL rule tests, API slice tests, rollback and concurrent reservation tests. Confirm green Commit Stage / Build and Test checks in GitHub Actions.
+
+Initial December 4 verification: all integration checks and four builds passed. Removing `AND packets >= :n` from the Catalog `LotRepository.java` conditional update caused three of six `LotRepositoryTests` to fail as expected (`rejectEmptyLot`, `rejectInsufficientStock`, `rejectSecondAttemptForLastPacket`). The guard was restored, the full build passed, and the temporary mutation branch was deleted. An additional offline-consumer test confirmed that RabbitMQ retained a queued event and delivered it after Transaction restarted. Full evidence is retained separately.
+
+Open the Jira Sprint I board, show the sprint goal and final issue status, then open Reports > Burndown chart and select Sprint I. Capture the actual chart for `sprint-1.md` before closing the sprint. Record the review video (at most five minutes), including success and failure cases.
+
+Independent fresh-clone result (Athena Yan): **Pending**. Record actual date, revisions, any needed corrections, and pass/fail here after following the script. Do not claim completion until verified.
+
+When finished, stop the platform from the deployment docker directory using `docker compose down`.
