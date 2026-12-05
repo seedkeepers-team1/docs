@@ -16,8 +16,7 @@ Recorded by Athena Yan, December 4, 2026, following docs/demo.md.
 
 **What I will change in Sprint II.** Start implementation earlier so the last day is for review and the demo, not coding. Run the build locally before every push. Re-plan the scope at the start of the sprint for two people instead of carrying over a three-person plan.
 
-**Estimate vs. actual.** Our sprint estimate was about 20–30 hours of work for the team. My logged time is 9 h 19 min, mostly on the template, Catalog reservation and tests, and the event consumer. The gap is mainly because the original plan assumed three people; with two of us, the work was split between us, and Logan logged the platform, Edge and integration work. Some time spent on setup and troubleshooting was not logged, which is something to fix in Sprint II.
-
+**Estimate vs. actual.** Our sprint estimate was about 20–30 hours of work for the team. My logged time is 9 h 19 min, mostly on the template, Catalog reservation and tests, and the event consumer. The gap is mainly because the original plan assumed three people; with two of us, the work was split between us, and Logan logged the platform, Edge and integration work. 
 
 ## Burndown
 ![burndown](burndown.png)
