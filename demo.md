@@ -5,7 +5,7 @@ Goal: an authenticated member reserves seed packets without overselling stock, a
 GitHub: https://github.com/seedkeepers-team1  
 Jira: https://loganreddell.atlassian.net/browse/SK  
 Initial verification: Logan Reddell, December 4, 2026, on synchronized local clones.  
-Independent fresh-clone result (Athena Yan): Passed, December 4, 2026. 
+Independent fresh-clone runner (Athena Yan): Passed, December 4, 2026. 
 
 ## 1. Start the system
 
