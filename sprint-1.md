@@ -1,12 +1,12 @@
 # Sprint I review and retrospective
 
 ## Sprint review video
+
 Video: https://youtu.be/WC63AIiMdrE
-Recorded by Athena Yan, December 4, 2026, following docs/demo.md.
+
+Recorded by Athena Yan, December 4, 2026, following `docs/demo.md`.
 
 ## Retrospective
-### Logan Reddell
-(Logan's answers)
 
 ### Athena Yan
 
@@ -26,7 +26,23 @@ Recorded by Athena Yan, December 4, 2026, following docs/demo.md.
 
 **What I will change in Sprint II.** I want to establish clearer responsibilities at the beginning of the sprint based on our two-person team. We should integrate and test changes throughout the sprint rather than leaving most of the end-to-end verification until the end. We should also keep Jira worklogs and documentation updated as we finish tasks so that closing the sprint requires less administrative work.
 
-**Estimate vs. actual.** My original estimated workload was 12 hours, and I logged 12 hours and 16 minutes before the retrospective. Although my total was close to the estimate, the distribution of work changed as I took on additional integration testing and documentation. This showed that our initial estimates were reasonable overall, but we need to account for integration, troubleshooting and changes in team responsibilities when planning Sprint II.
+**Estimate vs. actual.** My original estimated workload was 12 hours, and I logged 12 hours and 16 minutes before the retrospective. Although my total was close to the estimate, the distribution of work changed as I took on additional integration testing and documentation. We need to account for integration, troubleshooting and changes in team responsibilities when planning Sprint II.
+
+## Estimated vs. actual hours
+
+| Team member | Original estimate | Logged time | Difference |
+|---|---:|---:|---:|
+| Logan Reddell | 12h | 12h 16m | +16m |
+| Athena Yan | 15h | 9h 29m | -5h 31m |
+| Total | 27h | 21h 45m | -5h 15m |
+
+The team completed the walking skeleton with two members instead of three. The distribution of responsibilities changed during the sprint, and the shortened development schedule concentrated much of the integration and review work near the end.
+
+## Sprint II improvement actions
+
+1. Both members will re-estimate and assign all Sprint II subtasks before implementation begins. At the end of each working day, each member will update their Jira task statuses and log their actual hours.
+2. Both members will complete an end-to-end integration check by the midpoint of Sprint II and run local builds before pushing changes. The final day will be reserved for independent verification, documentation, review and submission.
 
 ## Burndown
+
 ![burndown](burndown.png)
