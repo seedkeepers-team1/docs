@@ -5,7 +5,8 @@ Goal: an authenticated member reserves seed packets without overselling stock, a
 GitHub: https://github.com/seedkeepers-team1  
 Jira: https://loganreddell.atlassian.net/browse/SK  
 Initial verification: Logan Reddell, December 4, 2026, on synchronized local clones.  
-Independent fresh-clone runner: Athena Yan (pending; record date, tested revisions and outcome after the run).
+Independent fresh-clone result (Athena Yan): Passed, December 4, 2026. Followed this script on Windows from new clones with no extra steps. Tested revisions: docs e467eb1c5ee551a1c7ecd104a5522dce129c18b4, 
+seedkeepers-deployment a7a0038eb02ec64ea116bc5fe152f737a7f659b8, catalog-service b442bb861efe9dc9fdad52c97a818d8c5d94be4b, transaction-service dfe2c7dabfb20f7196c02dbc36907cd8a424a096, germination-service e25b266a742920e265c6d648fde2be828c4cb946, edge-service aa66a0bb85dead768b89a4946dedd0e5e1c0dd00. Results: four containers and readiness UP on 9000–9003; both roles through Edge; browse order correct; 201, 409 ×2, 404, 400 ×5, 401, 403 as listed, stock 3, 1, 0 with one reservation; event received once, RabbitMQ replay logged as duplicate and ignored, one processed_event row; Redis keys, session kept after Edge restart, 429s, logout; four clean builds passed. Corrections: none needed.
 
 ## 1. Start the system
 
