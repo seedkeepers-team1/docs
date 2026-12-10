@@ -167,3 +167,178 @@ Independent fresh-clone result (Athena Yan): Passed, December 4, 2026. Followed 
 seedkeepers-deployment a7a0038eb02ec64ea116bc5fe152f737a7f659b8, catalog-service b442bb861efe9dc9fdad52c97a818d8c5d94be4b, transaction-service dfe2c7dabfb20f7196c02dbc36907cd8a424a096, germination-service e25b266a742920e265c6d648fde2be828c4cb946, edge-service aa66a0bb85dead768b89a4946dedd0e5e1c0dd00. Results: four containers and readiness UP on 9000–9003; both roles through Edge; browse order correct; 201, 409 ×2, 404, 400 ×5, 401, 403 as listed, stock 3, 1, 0 with one reservation; event received once, RabbitMQ replay logged as duplicate and ignored, one processed_event row; Redis keys, session kept after Edge restart, 429s, logout; four clean builds passed. Corrections: none needed.
 
 When finished, stop the platform from the deployment docker directory using `docker compose down`.
+
+# Seedkeepers Sprint II demo
+
+Goal: the whole system runs in Docker Compose behind Edge; a librarian registers a seed lot, and a member buys packets through Transaction, which synchronously asks Catalog to take the stock, so the quantity drops at once and is never oversold or taken twice.
+
+GitHub: https://github.com/seedkeepers-team1  
+Jira: https://loganreddell.atlassian.net/browse/SK  
+Architecture: Catalog owns seed lots and stock; Transaction owns purchases; Germination is a skeleton. See [contracts.md](contracts.md).  
+Independent fresh-clone runner (Athena Yan): Passed or Failed?, Date passed
+
+## 1. Start the system
+
+Install Git and Docker Desktop (Linux containers, at least 4 CPUs and 6 GB RAM). No JDK, HTTPie or Gradle run is needed for the demo itself. Start Docker Desktop and stop any other Seedkeepers or Polar project using ports 5432, 6379, 5672, 8080 or 9000. In an administrator PowerShell, add `127.0.0.1 keycloak` to `C:\Windows\System32\drivers\etc\hosts` only if absent.
+
+In ordinary PowerShell, clone into a new directory and start everything with one command:
+
+```powershell
+$root = Join-Path $HOME ('Seedkeepers-demo-' + (Get-Date -Format yyyyMMddHHmmss))
+New-Item -ItemType Directory $root
+Set-Location $root
+foreach ($repo in @('docs','seedkeepers-deployment','catalog-service','transaction-service','germination-service','edge-service')) {
+    git clone "https://github.com/seedkeepers-team1/$repo.git"
+    if ($LASTEXITCODE -ne 0) { throw "Clone failed: $repo" }
+    git -C $repo rev-parse HEAD
+}
+Set-Location "$root\seedkeepers-deployment\docker"
+docker compose up -d --build
+docker compose ps
+```
+
+The first build takes several minutes. Expect eight running services: `postgres`, `redis`, `rabbitmq`, `keycloak`, `catalog-service`, `transaction-service`, `germination-service`, `edge-service`. Only Edge (9000) and the platform services publish host ports; the three business services are reachable only inside the Compose network. Then check readiness:
+
+```powershell
+docker compose exec -T postgres psql -U user -c '\l'
+docker compose exec -T redis redis-cli ping
+Invoke-RestMethod 'http://keycloak:8080/realms/Seedkeepers/.well-known/openid-configuration' | Select-Object issuer
+Invoke-RestMethod 'http://localhost:9000/actuator/health/readiness'
+```
+
+Expect databases `catalog`, `transaction`, `germination`, Redis `PONG`, issuer `http://keycloak:8080/realms/Seedkeepers` and Edge `UP`. If Keycloak or an application is still starting, wait and retry; check `docker compose logs --tail 80 <service>` rather than recreating containers.
+
+## 2. Login through Edge
+
+Use two independent browser profiles (for example Chrome and Edge); two private windows of the same browser can share a session. In the first, visit http://localhost:9000/user (expect 401), then http://localhost:9000/oauth2/authorization/keycloak and log in as `lena` / `password`. Open these URLs:
+
+- http://localhost:9000/user
+- http://localhost:9000/catalog/whoami
+- http://localhost:9000/transaction/whoami
+- http://localhost:9000/germination/whoami
+
+Expect 200 and the librarian role for every response. In the second profile, do the same as `maya` / `password`, expecting the member role. The credentials are development-only.
+
+## 3. Load the write helper
+
+Writes go through Edge with CSRF protection on. In each profile, open http://localhost:9000/user, press F12, open Console and paste:
+
+```javascript
+var post = async (path, body) => {
+   const t = await fetch('/csrf', {cache:'no-store'}).then(r => r.json());
+   const r = await fetch(path, {method:'POST', headers:{
+     'Content-Type':'application/json', [t.headerName]:t.token
+   }, body:JSON.stringify(body)});
+   const text = await r.text();
+   let data; try {data=JSON.parse(text)} catch {data=text}
+   console.log(r.status, data); return {status:r.status,data};
+};
+```
+
+The helper fetches a fresh CSRF token from Edge for each write. It is a test aid, not application code.
+
+## 4. Librarian registers a lot
+
+In Lena's console:
+
+```javascript
+var lot = await post('/catalog/lots', {variety:'Demo tomato',packets:5});
+await post('/transaction/orders', {orderId:crypto.randomUUID(),lotId:lot.data.id,packets:1,growingPlan:'Home garden'});
+```
+
+Expect 201 with a new lot ID and 5 packets, then 403 (librarians cannot buy). Note the lot ID. Open http://localhost:9000/catalog/lots in both profiles; Demo tomato appears with 5 packets.
+
+## 5. Member buys packets and check errors
+
+In Maya's console, enter the lot ID when prompted and run:
+
+```javascript
+var lotId = Number(prompt('Lot ID created by Lena'));
+var order = {orderId:crypto.randomUUID(),lotId,packets:2,growingPlan:'Home garden'};
+await post('/transaction/orders', order);
+await fetch('/transaction/orders').then(r=>r.json())
+await fetch('/catalog/lots').then(r=>r.json())
+```
+
+Expect 201 with status `CONFIRMED` and Maya's token subject as `memberId`, one order in her list, and Demo tomato at 3 packets. Then run, in order:
+
+```javascript
+await post('/transaction/orders', order)                                                
+await post('/transaction/orders', {...order,packets:1})                                  
+await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:4})      
+await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),lotId:999999}) 
+await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:0})      
+await post('/catalog/lots',{variety:'Unauthorized',packets:1})                          
+await post('/catalog/internal/lots/'+lotId+'/allocations',{orderId:crypto.randomUUID(),packets:1}) 
+await fetch('/transaction/orders',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({...order,orderId:crypto.randomUUID()})}).then(r=>r.status)      
+```
+
+Expect `application/problem+json` for the 400, 404 and 409 responses. Stock stays at 3 throughout. Log in as `milo` in a third profile and open `http://localhost:9000/transaction/orders/` followed by Maya's order ID: expect 404, because members see only their own orders. If a response is 429, wait a few seconds for the rate-limit bucket to refill.
+
+Check the databases:
+
+```powershell
+docker compose exec -T postgres psql -U user -d catalog -c 'SELECT id,variety,packets,version FROM lot ORDER BY id;'
+docker compose exec -T postgres psql -U user -d catalog -c 'SELECT * FROM inventory_allocation ORDER BY allocated_at;'
+docker compose exec -T postgres psql -U user -d transaction -c 'SELECT order_id,member_id,lot_id,packets,status,failure_code FROM purchase_order ORDER BY created_at;'
+```
+
+Expect Demo tomato at 3, exactly one allocation receipt for Maya's order ID, one `CONFIRMED` purchase, `REJECTED` rows with `INSUFFICIENT_STOCK` and `LOT_NOT_FOUND`, and no row for the invalid request. No rejected request changes stock.
+
+## 6. Catalog unavailable
+
+In Lena's console create a second lot: `var lot2 = await post('/catalog/lots', {variety:'Retry bean',packets:5});`. In Maya's console:
+
+```javascript
+var lotId2 = Number(prompt('Retry bean lot ID'));
+var retry = {orderId:crypto.randomUUID(),lotId:lotId2,packets:1,growingPlan:'Home garden'};
+```
+
+Stop only Catalog:
+
+```powershell
+docker compose stop catalog-service
+```
+
+Run `await post('/transaction/orders', retry)` in Maya's console. Expect 503 with the `orderId`, never 500 or 201, and `GET /transaction/orders` shows the order as `PENDING`. Restart Catalog and wait until it is ready:
+
+```powershell
+docker compose start catalog-service
+docker compose logs --tail 50 catalog-service
+```
+
+Run `await post('/transaction/orders', retry)` again. Expect 201 `CONFIRMED`, Retry bean at 4 packets and exactly one receipt for that order ID: the retry with the same order ID finishes the order without taking stock twice.
+
+## 7. Redis, rate limiting and logout
+
+While authenticated, run `docker compose exec -T redis redis-cli keys '*'` and expect session keys under `seedkeepers:edge` and rate-limit keys. Restart only Edge with `docker compose restart edge-service`, wait for readiness, then revisit `/user` and `/catalog/whoami`: authentication and token relay persist.
+
+In a console on the authenticated localhost:9000 origin, run:
+
+```javascript
+Promise.all(Array.from({length: 40}, () => fetch('/catalog/whoami').then(r => r.status))).then(console.log)
+```
+
+Expect some 200 and some 429 responses. Visit http://localhost:9000/logout and submit the logout form; `/user` returns 401, and the login URL again requires Keycloak authentication.
+
+## 8. Builds and known limitations
+
+With Docker running, the automated tests can be run from the clone:
+
+```powershell
+$env:JAVA_TOOL_OPTIONS = '-Duser.timezone=UTC'
+foreach ($repo in @('catalog-service','transaction-service','germination-service','edge-service')) {
+    Set-Location "$root\$repo"
+    .\gradlew.bat clean build
+    if ($LASTEXITCODE -ne 0) { throw "Build failed: $repo" }
+}
+```
+
+Expect all four builds to succeed, including the PostgreSQL allocation tests (one decrement per order ID, concurrent buyers for the last packet, concurrent copies of one order) and the Transaction tests for PENDING, CONFIRMED, REJECTED and retry. Confirm green Commit Stage / Build and Test checks in GitHub Actions.
+
+Known limitations: there is no distributed transaction; if Catalog takes the stock but its answer is lost, the order stays `PENDING` until the member sends the same request again, which finishes it without a second decrement. Nothing retries automatically. The internal Catalog endpoint is protected by the member's token, Edge's route rules and the private Compose network, not by a separate service identity. The Sprint I `SeedPacketsReserved` event and its consumer remain, but purchases do not send it. Not in this sprint: UI, Kubernetes, lineage, returns, germination tests, donor portal, automatic retries and circuit breaker.
+
+Independent fresh-clone result (Athena Yan): Passed or Failed?, Date passed ...
+
+When finished, stop the system from the deployment docker directory using `docker compose stop`.
