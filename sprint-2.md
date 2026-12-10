@@ -41,7 +41,7 @@ Not started this sprint, left in the backlog: lineage, returns, germination test
 | Team member | Original estimate | Logged time |   Difference |
 |---|---:|------------:|-------------:|
 | Logan Reddell | 4h 15m | <from Jira> | <difference> |
-| Athena Yan | 7h 30m |          5h |      -2h 30m |
+| Athena Yan | 7h 30m |      5h 15m |      -1h 45m |
 | Total | 11h 45m |     <total> | <difference> |
 
 <Two or three sentences on why the actual hours differed, for example the December 8 architecture change and environment troubleshooting.>

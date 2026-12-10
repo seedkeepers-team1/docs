@@ -175,7 +175,7 @@ Goal: the whole system runs in Docker Compose behind Edge; a librarian registers
 GitHub: https://github.com/seedkeepers-team1  
 Jira: https://loganreddell.atlassian.net/browse/SK  
 Architecture: Catalog owns seed lots and stock; Transaction owns purchases; Germination is a skeleton. See [contracts.md](contracts.md).  
-Independent fresh-clone runner (Athena Yan): Passed or Failed?, Date passed
+Independent fresh-clone runner (Athena Yan): Passed, December 10, 2026.
 
 ## 1. Start the system
 
@@ -197,7 +197,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-The first build takes several minutes. Expect eight running services: `postgres`, `redis`, `rabbitmq`, `keycloak`, `catalog-service`, `transaction-service`, `germination-service`, `edge-service`. Only Edge (9000) and the platform services publish host ports; the three business services are reachable only inside the Compose network. Then check readiness:
+The first build takes several minutes. Expect eight running services: `postgres`, `redis`, `rabbitmq`, `keycloak`, `catalog-service`, `transaction-service`, `germination-service`, `edge-service`. Only Edge (9000), Keycloak (8080) and the RabbitMQ management page (15672) publish host ports; PostgreSQL, Redis and the three business services are reachable only inside the Compose network. Edge can show `health: starting` for a few seconds after the others are healthy; run `docker compose ps` again until it is healthy. Then check readiness:
 
 ```powershell
 docker compose exec -T postgres psql -U user -c '\l'
@@ -221,13 +221,13 @@ Expect 200 and the librarian role for every response. In the second profile, do 
 
 ## 3. Load the write helper
 
-Writes go through Edge with CSRF protection on. In each profile, open http://localhost:9000/user, press F12, open Console and paste:
+Writes go through Edge with CSRF protection on. In each profile, open http://localhost:9000/user, press F12, open Console and paste the helper below. Paste it again in every new window, and again after reloading the page or logging in again, because the console forgets it (otherwise you get `post is not defined`):
 
 ```javascript
 var post = async (path, body) => {
-   const t = await fetch('/csrf', {cache:'no-store'}).then(r => r.json());
+   const m = document.cookie.match(/XSRF-TOKEN=([^;]+)/);
    const r = await fetch(path, {method:'POST', headers:{
-     'Content-Type':'application/json', [t.headerName]:t.token
+     'Content-Type':'application/json', 'X-XSRF-TOKEN': m ? decodeURIComponent(m[1]) : ''
    }, body:JSON.stringify(body)});
    const text = await r.text();
    let data; try {data=JSON.parse(text)} catch {data=text}
@@ -235,7 +235,7 @@ var post = async (path, body) => {
 };
 ```
 
-The helper fetches a fresh CSRF token from Edge for each write. It is a test aid, not application code.
+Edge keeps the CSRF token in the XSRF-TOKEN cookie; the helper sends its value back in the X-XSRF-TOKEN header, as a browser front end would. It is a test aid, not application code.
 
 ## 4. Librarian registers a lot
 
@@ -246,11 +246,11 @@ var lot = await post('/catalog/lots', {variety:'Demo tomato',packets:5});
 await post('/transaction/orders', {orderId:crypto.randomUUID(),lotId:lot.data.id,packets:1,growingPlan:'Home garden'});
 ```
 
-Expect 201 with a new lot ID and 5 packets, then 403 (librarians cannot buy). Note the lot ID. Open http://localhost:9000/catalog/lots in both profiles; Demo tomato appears with 5 packets.
+Expect 201 with a new lot ID and 5 packets, then 403 (librarians cannot buy). Note the lot ID (4 on a fresh database). Open http://localhost:9000/catalog/lots in both profiles; Demo tomato appears with 5 packets.
 
 ## 5. Member buys packets and check errors
 
-In Maya's console, enter the lot ID when prompted and run:
+In Maya's console (helper already pasted), run this once and enter Lena's lot ID when prompted. Running it again would create a second order:
 
 ```javascript
 var lotId = Number(prompt('Lot ID created by Lena'));
@@ -263,18 +263,18 @@ await fetch('/catalog/lots').then(r=>r.json())
 Expect 201 with status `CONFIRMED` and Maya's token subject as `memberId`, one order in her list, and Demo tomato at 3 packets. Then run, in order:
 
 ```javascript
-await post('/transaction/orders', order)                                                
-await post('/transaction/orders', {...order,packets:1})                                  
-await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:4})      
-await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),lotId:999999}) 
-await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:0})      
-await post('/catalog/lots',{variety:'Unauthorized',packets:1})                          
-await post('/catalog/internal/lots/'+lotId+'/allocations',{orderId:crypto.randomUUID(),packets:1}) 
+await post('/transaction/orders', order)                                                // 200: same order again, no stock taken
+await post('/transaction/orders', {...order,packets:1})                                  // 409: same order id, different details
+await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:4})       // 409: not enough packets
+await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),lotId:999999})   // 404: unknown lot
+await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:0})       // 400: invalid quantity
+await post('/catalog/lots',{variety:'Unauthorized',packets:1})                           // 403: member cannot register lots
+await post('/catalog/internal/lots/'+lotId+'/allocations',{orderId:crypto.randomUUID(),packets:1}) // 403 or 404: internal route blocked by Edge
 await fetch('/transaction/orders',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({...order,orderId:crypto.randomUUID()})}).then(r=>r.status)      
+  body:JSON.stringify({...order,orderId:crypto.randomUUID()})}).then(r=>r.status)      // 403: no CSRF token
 ```
 
-Expect `application/problem+json` for the 400, 404 and 409 responses. Stock stays at 3 throughout. Log in as `milo` in a third profile and open `http://localhost:9000/transaction/orders/` followed by Maya's order ID: expect 404, because members see only their own orders. If a response is 429, wait a few seconds for the rate-limit bucket to refill.
+Expect `application/problem+json` for the 400, 404 and 409 responses. Stock stays at 3 throughout. Run `order.orderId` in Maya's console and copy the id. Log in as `milo` in a third profile, open `/user`, and in its console run `await fetch('/transaction/orders/' + prompt("Maya's order id")).then(r=>r.status)`, pasting the id when asked: expect 404, because members see only their own orders. If a response is 429, wait a few seconds for the rate-limit bucket to refill.
 
 Check the databases:
 
@@ -288,7 +288,7 @@ Expect Demo tomato at 3, exactly one allocation receipt for Maya's order ID, one
 
 ## 6. Catalog unavailable
 
-In Lena's console create a second lot: `var lot2 = await post('/catalog/lots', {variety:'Retry bean',packets:5});`. In Maya's console:
+If a write now returns 401, that login has expired: log in again, open `/user` and paste the helper again. In Lena's console create a second lot (5 on a fresh database): `var lot2 = await post('/catalog/lots', {variety:'Retry bean',packets:5});`. In Maya's console:
 
 ```javascript
 var lotId2 = Number(prompt('Retry bean lot ID'));
@@ -301,14 +301,14 @@ Stop only Catalog:
 docker compose stop catalog-service
 ```
 
-Run `await post('/transaction/orders', retry)` in Maya's console. Expect 503 with the `orderId`, never 500 or 201, and `GET /transaction/orders` shows the order as `PENDING`. Restart Catalog and wait until it is ready:
+Run `await post('/transaction/orders', retry)` in Maya's console. Expect 503 with the `orderId`, never 500 or 201, and `GET /transaction/orders` shows the order as `PENDING`. Start Catalog again and wait until `ps` shows it healthy (about 20 to 30 seconds):
 
 ```powershell
 docker compose start catalog-service
-docker compose logs --tail 50 catalog-service
+docker compose ps catalog-service
 ```
 
-Run `await post('/transaction/orders', retry)` again. Expect 201 `CONFIRMED`, Retry bean at 4 packets and exactly one receipt for that order ID: the retry with the same order ID finishes the order without taking stock twice.
+Run `await post('/transaction/orders', retry)` again, with the same `retry` and so the same order ID. Expect 201 `CONFIRMED`, Retry bean at 4 packets and exactly one receipt for that order ID: the retry with the same order ID finishes the order without taking stock twice.
 
 ## 7. Redis, rate limiting and logout
 
@@ -339,6 +339,6 @@ Expect all four builds to succeed, including the PostgreSQL allocation tests (on
 
 Known limitations: there is no distributed transaction; if Catalog takes the stock but its answer is lost, the order stays `PENDING` until the member sends the same request again, which finishes it without a second decrement. Nothing retries automatically. The internal Catalog endpoint is protected by the member's token, Edge's route rules and the private Compose network, not by a separate service identity. The Sprint I `SeedPacketsReserved` event and its consumer remain, but purchases do not send it. Not in this sprint: UI, Kubernetes, lineage, returns, germination tests, donor portal, automatic retries and circuit breaker.
 
-Independent fresh-clone result (Athena Yan): Passed or Failed?, Date passed ...
+Independent fresh-clone result (Athena Yan): Passed, December 10, 2026. Followed this script on Windows from new clones with no extra steps. Tested revisions: docs 833a496bde6b295a8e07e20d3e16afa7bab15fce, seedkeepers-deployment 3b189201fc19119959fe1e3d71d89ad9ab348ea9, catalog-service 7264ed4675557290904f1b8acf0b4169f386adce, transaction-service bf72113eeaea95d006c41c9d7975dec8667799d6, germination-service 61c4e2e9b25467700783043a0cf7175190d6e411, edge-service 1f82e534ce008b337bdd4456d6a81569cce44397. Results: eight containers healthy and Edge readiness UP; both roles through Edge; Lena's lot 201 (ID 4), Lena's order 403; Maya's order 201 CONFIRMED, stock 5 to 3; repeat 200, conflict 409, not enough 409, unknown lot 404, zero packets 400, member lot registration 403, internal route blocked, no CSRF 403; Milo 404 for Maya's order; database rows as expected; Catalog stopped 503 and PENDING, after restart the same order 201 CONFIRMED and stock taken once; session kept after Edge restart, 429s, logout. Corrections: the write helper reads Edge's XSRF-TOKEN cookie (Edge has no /csrf endpoint); the Milo check prompts for Maya's order id; added notes to re-paste the helper after reloading or logging in again.
 
 When finished, stop the system from the deployment docker directory using `docker compose stop`.
