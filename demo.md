@@ -170,12 +170,12 @@ When finished, stop the platform from the deployment docker directory using `doc
 
 # Seedkeepers Sprint II demo
 
-Goal: the whole system runs in Docker Compose behind Edge; a librarian registers a seed lot, and a member buys packets through Transaction, which synchronously asks Catalog to take the stock, so the quantity drops at once and is never oversold or taken twice.
+Goal: the whole system runs in Docker Compose behind Edge; a librarian registers a seed lot, and a member buys packets. Transaction saves the order and publishes an `OrderPlaced` event through RabbitMQ; Catalog consumes it, takes the stock and answers with `StockAllocated` or `StockRejected`. Stock is never oversold, and a repeated message never takes it twice.
 
 GitHub: https://github.com/seedkeepers-team1  
 Jira: https://loganreddell.atlassian.net/browse/SK  
-Architecture: Catalog owns seed lots and stock; Transaction owns purchases; Germination is a skeleton. See [contracts.md](contracts.md).  
-Independent fresh-clone runner (Athena Yan): Passed, December 10, 2026.
+Architecture: Catalog owns seed lots and stock; Transaction owns purchases; they talk only through RabbitMQ events; Germination is a skeleton. See [contracts.md](contracts.md).  
+Independent fresh-clone runner (Athena Yan): Passed, December 11, 2026.
 
 ## 1. Start the system
 
@@ -206,7 +206,7 @@ Invoke-RestMethod 'http://keycloak:8080/realms/Seedkeepers/.well-known/openid-co
 Invoke-RestMethod 'http://localhost:9000/actuator/health/readiness'
 ```
 
-Expect databases `catalog`, `transaction`, `germination`, Redis `PONG`, issuer `http://keycloak:8080/realms/Seedkeepers` and Edge `UP`. If Keycloak or an application is still starting, wait and retry; check `docker compose logs --tail 80 <service>` rather than recreating containers.
+Expect databases `catalog`, `transaction`, `germination`, Redis `PONG`, issuer `http://keycloak:8080/realms/Seedkeepers` and Edge `UP`. Open http://localhost:15672 (user / password) and choose Queues: expect `order-placed.catalog-service`, `stock-allocated.transaction-service` and `stock-rejected.transaction-service`. If Keycloak or an application is still starting, wait and retry; check `docker compose logs --tail 80 <service>` rather than recreating containers.
 
 ## 2. Login through Edge
 
@@ -233,9 +233,10 @@ var post = async (path, body) => {
    let data; try {data=JSON.parse(text)} catch {data=text}
    console.log(r.status, data); return {status:r.status,data};
 };
+var wait = () => new Promise(r => setTimeout(r, 2000));
 ```
 
-Edge keeps the CSRF token in the XSRF-TOKEN cookie; the helper sends its value back in the X-XSRF-TOKEN header, as a browser front end would. It is a test aid, not application code.
+Edge keeps the CSRF token in the XSRF-TOKEN cookie; the helper sends its value back in the X-XSRF-TOKEN header, as a browser front end would. `wait()` pauses two seconds so the events have time to arrive. It is a test aid, not application code.
 
 ## 4. Librarian registers a lot
 
@@ -256,37 +257,42 @@ In Maya's console (helper already pasted), run this once and enter Lena's lot ID
 var lotId = Number(prompt('Lot ID created by Lena'));
 var order = {orderId:crypto.randomUUID(),lotId,packets:2,growingPlan:'Home garden'};
 await post('/transaction/orders', order);
+await wait();
 await fetch('/transaction/orders').then(r=>r.json())
 await fetch('/catalog/lots').then(r=>r.json())
 ```
 
-Expect 201 with status `CONFIRMED` and Maya's token subject as `memberId`, one order in her list, and Demo tomato at 3 packets. Then run, in order:
+Expect 202 with status `PENDING` and Maya's token subject as `memberId`. After the wait, her order is `CONFIRMED` and Demo tomato is at 3 packets. Then run, in order:
 
 ```javascript
-await post('/transaction/orders', order)                                                // 200: same order again, no stock taken
-await post('/transaction/orders', {...order,packets:1})                                  // 409: same order id, different details
-await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:4})       // 409: not enough packets
-await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),lotId:999999})   // 404: unknown lot
-await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:0})       // 400: invalid quantity
-await post('/catalog/lots',{variety:'Unauthorized',packets:1})                           // 403: member cannot register lots
-await post('/catalog/internal/lots/'+lotId+'/allocations',{orderId:crypto.randomUUID(),packets:1}) // 403 or 404: internal route blocked by Edge
+await post('/transaction/orders', order)                                                   // 200 CONFIRMED: same order again, no stock taken
+await post('/transaction/orders', {...order,packets:1})                                    // 409: same order id, different details
+var low = await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:4})        // 202 PENDING
+var lost = await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),lotId:999999})    // 202 PENDING
+await post('/transaction/orders', {...order,orderId:crypto.randomUUID(),packets:0})         // 400: invalid quantity
+await post('/catalog/lots',{variety:'Unauthorized',packets:1})                             // 403: member cannot register lots
+await post('/catalog/internal/lots/'+lotId+'/allocations',{orderId:crypto.randomUUID(),packets:1}) // 403 or 404: no HTTP route between the services
 await fetch('/transaction/orders',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({...order,orderId:crypto.randomUUID()})}).then(r=>r.status)      // 403: no CSRF token
+  body:JSON.stringify({...order,orderId:crypto.randomUUID()})}).then(r=>r.status)        // 403: no CSRF token
+await wait();
+await fetch('/transaction/orders/'+low.data.orderId).then(r=>r.json())    // REJECTED, INSUFFICIENT_STOCK
+await fetch('/transaction/orders/'+lost.data.orderId).then(r=>r.json())   // REJECTED, LOT_NOT_FOUND
 ```
 
-Expect `application/problem+json` for the 400, 404 and 409 responses. Stock stays at 3 throughout. Run `order.orderId` in Maya's console and copy the id. Log in as `milo` in a third profile, open `/user`, and in its console run `await fetch('/transaction/orders/' + prompt("Maya's order id")).then(r=>r.status)`, pasting the id when asked: expect 404, because members see only their own orders. If a response is 429, wait a few seconds for the rate-limit bucket to refill.
+Expect `application/problem+json` for the 400 and 409 responses. Not enough stock and an unknown lot are decided by Catalog after the order is accepted, so they appear as `REJECTED` orders with the reason in `failureCode`. Stock stays at 3 throughout. Run `order.orderId` in Maya's console and copy the id. Log in as `milo` in a third profile, open `/user`, and in its console run `await fetch('/transaction/orders/' + prompt("Maya's order id")).then(r=>r.status)`, pasting the id when asked: expect 404, because members see only their own orders. If a response is 429, wait a few seconds for the rate-limit bucket to refill.
 
-Check the databases:
+Check the databases and the event log:
 
 ```powershell
 docker compose exec -T postgres psql -U user -d catalog -c 'SELECT id,variety,packets,version FROM lot ORDER BY id;'
 docker compose exec -T postgres psql -U user -d catalog -c 'SELECT * FROM inventory_allocation ORDER BY allocated_at;'
 docker compose exec -T postgres psql -U user -d transaction -c 'SELECT order_id,member_id,lot_id,packets,status,failure_code FROM purchase_order ORDER BY created_at;'
+docker compose logs catalog-service transaction-service | Select-String 'OrderPlaced|Published|CONFIRMED|REJECTED|Duplicate'
 ```
 
-Expect Demo tomato at 3, exactly one allocation receipt for Maya's order ID, one `CONFIRMED` purchase, `REJECTED` rows with `INSUFFICIENT_STOCK` and `LOT_NOT_FOUND`, and no row for the invalid request. No rejected request changes stock.
+Expect Demo tomato at 3, exactly one allocation receipt for Maya's order ID, one `CONFIRMED` purchase, `REJECTED` rows with `INSUFFICIENT_STOCK` and `LOT_NOT_FOUND`, and no row for the invalid request. The logs show each `OrderPlaced` received by Catalog and each answer published. No rejected order changes stock.
 
-## 6. Catalog unavailable
+## 6. Catalog unavailable and duplicate messages
 
 If a write now returns 401, that login has expired: log in again, open `/user` and paste the helper again. In Lena's console create a second lot (5 on a fresh database): `var lot2 = await post('/catalog/lots', {variety:'Retry bean',packets:5});`. In Maya's console:
 
@@ -301,14 +307,14 @@ Stop only Catalog:
 docker compose stop catalog-service
 ```
 
-Run `await post('/transaction/orders', retry)` in Maya's console. Expect 503 with the `orderId`, never 500 or 201, and `GET /transaction/orders` shows the order as `PENDING`. Start Catalog again and wait until `ps` shows it healthy (about 20 to 30 seconds):
+In Maya's console run `await post('/transaction/orders', retry)` twice. Expect 202 `PENDING`, then 200 `PENDING`: Transaction still accepts orders while Catalog is down, and the second send puts a second `OrderPlaced` message for the same order in the queue. In the RabbitMQ management page, `order-placed.catalog-service` shows 2 messages waiting. Start Catalog again and wait until `ps` shows it healthy (about 20 to 30 seconds):
 
 ```powershell
 docker compose start catalog-service
 docker compose ps catalog-service
 ```
 
-Run `await post('/transaction/orders', retry)` again, with the same `retry` and so the same order ID. Expect 201 `CONFIRMED`, Retry bean at 4 packets and exactly one receipt for that order ID: the retry with the same order ID finishes the order without taking stock twice.
+Without sending anything, run `await fetch('/transaction/orders/' + retry.orderId).then(r=>r.json())` and `await fetch('/catalog/lots').then(r=>r.json())`. Expect `CONFIRMED`, Retry bean at 4 packets, exactly one receipt for that order ID and an empty queue: Catalog processed both waiting messages, and the receipt keyed by order ID meant the second one took nothing. A message delivered twice with the same event ID is skipped through the `processed_event` table and logged as `Duplicate event ... ignored`.
 
 ## 7. Redis, rate limiting and logout
 
@@ -335,10 +341,10 @@ foreach ($repo in @('catalog-service','transaction-service','germination-service
 }
 ```
 
-Expect all four builds to succeed, including the PostgreSQL allocation tests (one decrement per order ID, concurrent buyers for the last packet, concurrent copies of one order) and the Transaction tests for PENDING, CONFIRMED, REJECTED and retry. Confirm green Commit Stage / Build and Test checks in GitHub Actions.
+Expect all four builds to succeed, including the PostgreSQL allocation tests (one decrement per order ID, concurrent buyers for the last packet), the Catalog event tests (a message delivered twice is ignored, two messages for one order take stock once, not enough stock and unknown lot publish `StockRejected`) and the Transaction tests (publish only after commit, confirm, reject with reason, duplicate events ignored). Confirm green Commit Stage / Build and Test checks in GitHub Actions.
 
-Known limitations: there is no distributed transaction; if Catalog takes the stock but its answer is lost, the order stays `PENDING` until the member sends the same request again, which finishes it without a second decrement. Nothing retries automatically. The internal Catalog endpoint is protected by the member's token, Edge's route rules and the private Compose network, not by a separate service identity. The Sprint I `SeedPacketsReserved` event and its consumer remain, but purchases do not send it. Not in this sprint: UI, Kubernetes, lineage, returns, germination tests, donor portal, automatic retries and circuit breaker.
+Known limitations: there is no outbox table, so if Transaction commits an order but RabbitMQ is unreachable at that moment, the event is not sent; the order stays `PENDING` until the member sends the same request again, which publishes it again safely. Results are seen by checking `GET /transaction/orders`; there is no push notification. Not in this sprint: UI, Kubernetes, lineage, returns, germination tests, donor portal, dead-letter queues and circuit breaker.
 
-Independent fresh-clone result (Athena Yan): Passed, December 10, 2026. Followed this script on Windows from new clones with no extra steps. Tested revisions: docs 833a496bde6b295a8e07e20d3e16afa7bab15fce, seedkeepers-deployment 3b189201fc19119959fe1e3d71d89ad9ab348ea9, catalog-service 7264ed4675557290904f1b8acf0b4169f386adce, transaction-service bf72113eeaea95d006c41c9d7975dec8667799d6, germination-service 61c4e2e9b25467700783043a0cf7175190d6e411, edge-service 1f82e534ce008b337bdd4456d6a81569cce44397. Results: eight containers healthy and Edge readiness UP; both roles through Edge; Lena's lot 201 (ID 4), Lena's order 403; Maya's order 201 CONFIRMED, stock 5 to 3; repeat 200, conflict 409, not enough 409, unknown lot 404, zero packets 400, member lot registration 403, internal route blocked, no CSRF 403; Milo 404 for Maya's order; database rows as expected; Catalog stopped 503 and PENDING, after restart the same order 201 CONFIRMED and stock taken once; session kept after Edge restart, 429s, logout. Corrections: the write helper reads Edge's XSRF-TOKEN cookie (Edge has no /csrf endpoint); the Milo check prompts for Maya's order id; added notes to re-paste the helper after reloading or logging in again.
+Independent fresh-clone result (Athena Yan): Passed, December 11, 2026. Followed this script on Windows from new clones with no extra steps. Tested revisions: docs 833a496bde6b295a8e07e20d3e16afa7bab15fce, seedkeepers-deployment 3b189201fc19119959fe1e3d71d89ad9ab348ea9, catalog-service 9b8b96ad95a36a50708fae2cf8b72ce0dbb992fe, transaction-service 12f83fcdf6c96d0a7cc8f823faa38d5222fc24f3, germination-service 61c4e2e9b25467700783043a0cf7175190d6e411, edge-service 1f82e534ce008b337bdd4456d6a81569cce44397. Results: eight containers healthy, Edge readiness UP and the three RabbitMQ queues present; both roles through Edge; Lena's lot 201 (ID 4), Lena's order 403; Maya's order 202 PENDING, then CONFIRMED with stock 5 to 3; repeat 200, conflict 409, not enough 202 then REJECTED INSUFFICIENT_STOCK, unknown lot 202 then REJECTED LOT_NOT_FOUND, zero packets 400, member lot registration 403, internal route blocked, no CSRF 403; Milo 404 for Maya's order; database rows and event logs as expected; with Catalog stopped the same order sent twice gave 202 and 200 PENDING with 2 messages queued, and after restart it was CONFIRMED with stock taken once and the queue empty; session kept after Edge restart, 429s, logout. Corrections: none.
 
 When finished, stop the system from the deployment docker directory using `docker compose stop`.
