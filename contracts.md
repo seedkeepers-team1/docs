@@ -159,3 +159,63 @@ an offline-consumer delivery can be retained. If Transaction later adds
 business side effects, their persistence and the duplicate marker must share
 a transaction. Both team members must review changes to this contract before
 the producer, consumer or API implementations diverge.
+
+## Sprint II
+
+The browser signs in through Edge at http://localhost:9000. Edge keeps the
+OAuth client in a Redis-backed session and relays the access token downstream.
+After OIDC login, GET /user returns the user and makes the XSRF-TOKEN cookie
+available. The browser sends that value in X-XSRF-TOKEN on each write.
+
+| Edge endpoint | Downstream endpoint | Role | Success |
+|---|---|---|---|
+| `GET /catalog/lots` | `GET /lots` | Member or librarian | 200, available lots, excluding zero stock. |
+| `POST /catalog/lots` | `POST /lots` | Librarian | 201, new `id`, `variety`, `packets` and `version`. |
+| `POST /transaction/orders` | `POST /orders` | Member | 201 on first confirmation, 200 on confirmed replay. |
+| `GET /transaction/orders` | `GET /orders` | Member | 200, caller's orders. |
+| `GET /transaction/orders/{orderId}` | `GET /orders/{orderId}` | Member | 200 for caller's order, 404 otherwise. |
+| `GET /catalog/whoami`, `/transaction/whoami`, `/germination/whoami` | `GET /whoami` | Authenticated | 200 with downstream service, username, roles. |
+| `GET /user` | Edge only | Signed-in user | 200, profile and `XSRF-TOKEN` cookie. |
+| Private only | `POST /internal/lots/{lotId}/allocations` | Member JWT relayed by Transaction | 200 with receipt. |
+
+### Catalog intake
+
+A librarian posts a nonblank variety (up to 255 characters) and a positive
+integer packet count. Example request:
+
+```json
+{"variety":"Demo tomato","packets":5}
+```
+
+### Purchase and inventory
+
+A member posts a positive lot ID, positive whole packet count, nonblank
+growing plan (up to 1000 characters), and a client-generated UUID.
+A single purchase attempt keeps that UUID and body across retries.
+
+```json
+{"orderId":"c2035230-122c-4b02-90ee-3a7d38cac6f1","lotId":42,"packets":2,"growingPlan":"Home garden"}
+```
+
+The order response contains orderId, memberId (the JWT subject), lotId,
+packets, growingPlan, status, failureCode, createdAt, and updatedAt.
+
+Transaction calls Catalog's POST /internal/lots/{lotId}/allocations
+with the member JWT and the orderId and packets in the JSON body.
+The receipt contains orderId, lotId, memberId, packets, and allocatedAt.
+Catalog atomically validates and decrements stock before returning the receipt.
+Transaction confirms the purchase with the same UUID.
+
+Validation returns 400. Anonymous protected reads return 401.
+Wrong role or missing CSRF on an authenticated write returns 403.
+A missing lot returns 404 with LOT_NOT_FOUND. Insufficient stock returns
+409 with INSUFFICIENT_STOCK. Both durable rejections persist REJECTED.
+An order ID with different contents returns 409. An ambiguous upstream failure
+returns 503 and leaves PENDING. Retry the exact request with the same UUID.
+The first successful confirmation returns 201. A confirmed replay returns 200.
+A rejected replay returns its stored rejection. A request for another member's
+order returns 404.
+
+Catalog's internal allocation path is unreachable via Edge. The old
+Catalog reservation endpoint is retired. Sprint I's event names and prior
+history remain documented above.
