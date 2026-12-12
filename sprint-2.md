@@ -2,13 +2,9 @@
 
 ## Sprint review
 
-Sprint goal: the whole system runs in Docker Compose behind Edge, and a member can buy seed packets through Transaction. Transaction saves the order and publishes an event through RabbitMQ, and Catalog consumes it and updates the stock without ever overselling or taking stock twice.
+Sprint dates: December 8-11, 2026. The original goal was to run the complete system in Docker Compose, demonstrate seed-lot intake and member purchases, and keep Germination as a skeleton. The December 10 demonstration used synchronous allocation. Following the professor's feedback, the team revised purchase communication to RabbitMQ: Transaction submits an order, Catalog allocates stock, and Transaction processes the result. The professor accepted the local shared PostgreSQL container with separate databases and discussed a follow-up demonstration with both members.
 
-Demo: shown live on December 10, 2026 with the synchronous version. After the professor's feedback that day, the purchase was changed to asynchronous messaging, and `docs/demo.md` (Sprint II section) now follows the asynchronous version. Professor feedback: <what the professor said on Thursday>.
-
-Completed: lot registration (SK-55), per-order stock allocation (SK-56), purchase orders (SK-57), business tests (SK-59), containers and Docker Compose (SK-53, SK-54), Edge CSRF writes and route rules (SK-60), contracts (SK-52), fresh-clone verification (SK-61), demo instructions (SK-62), and the asynchronous purchase through RabbitMQ (SK-65), which replaced the synchronous Catalog call from SK-58.
-
-Not started this sprint, left in the backlog: lineage, returns, germination testing and donations (SK-14 to SK-19), Kubernetes, the signature challenge and a UI.
+Catalog PR #5 and Transaction PR #5 were merged on December 11. Their Commit Stage workflows passed on the reviewed branch heads. Athena recorded her independent fresh-clone results in [demo.md](demo.md); Logan subsequently reported that all demo checks worked. The team completed the reduced-scope workflow, Compose integration, security checks and async revision. Remaining domain flows, Kubernetes, the signature challenge and UI are deferred.
 
 ## Retrospective
 
@@ -26,32 +22,40 @@ Not started this sprint, left in the backlog: lineage, returns, germination test
 
 ### Logan Reddell
 
-**What went well.** <Logan>
+The following is a factual review of Logan's work and reported verification, with proposed follow-up actions.
 
-**What did not go well.** <Logan>
+**What went well.** The Java 21 Dockerfiles, Docker Compose integration and Edge configuration were completed and merged. All eight containers were reported healthy in the deployment demonstration. Logan reported that the final demo checks worked.
 
-**Did the Sprint I changes help?** <Logan>
+**What did not go well.** The purchase communication changed after the initial demonstration, requiring another round of integration and documentation. Actual logged time exceeded the original estimate by 45 minutes.
 
-**What I will change.** <Logan>
+**Did the Sprint I changes help?** Separate Jira assignments made deployment and business logic responsibilities traceable. Athena's independent fresh-clone verification provided a reproducible test procedure. The mid-sprint architecture change still required rework.
 
-**Estimate vs. actual.** <Logan>
+**Proposed changes.** Agree on the communication contract before implementation; run a clean Compose integration check before the demonstration; reserve time to review and explain the framework configuration together.
+
+**Estimate vs. actual.** Jira records 5h of work against the original 4h 15m estimate: architecture 1h, Dockerfiles 1h 15m, Compose 1h 15m, Edge security 1h, final review 30m.
 
 ## Estimated vs. actual hours
 
-| Team member | Original estimate | Logged time |   Difference |
-|---|---:|------------:|-------------:|
-| Logan Reddell | 4h 15m | <from Jira> | <difference> |
-| Athena Yan | 7h 30m |      7h 15m |         -15m |
-| Total | 11h 45m |     <total> | <difference> |
+| Team member | Original estimate | Logged time | Difference |
+|---|---:|---:|---:|
+| Logan Reddell | 4h 15m | 5h | +45m |
+| Athena Yan | 7h 30m | 7h 15m | -15m |
+| Total | 11h 45m | 12h 15m | +30m |
 
-<Two or three sentences on why the actual hours differed, for example the December 8 architecture change and environment troubleshooting.>
+The additional asynchronous story SK-65 accounted for 2h of Athena's logged time and was not in the original plan. The team finished 30 minutes over the original aggregate estimate.
 
 ## Lessons for the next project
 
-1. Agree on the contract first. Writing the endpoint names, request fields and error codes into `contracts.md` before coding would have saved the rework when Catalog and Transaction were connected.
-2. Make retries safe by design. A client-chosen order id plus a receipt in the database is what let us retry a failed purchase without taking stock twice.
-3. Fix the environment once. Putting the timezone setting and the Docker checks into the setup steps would have saved repeated failed builds in both sprints.
+1. Agree on interface names, event fields and error behavior before implementing service integration.
+2. Keep retry effects idempotent using a client-generated order ID and a database allocation receipt.
+3. Record a clean integration run before the demonstration and resolve environment problems in the setup instructions.
 
 ## Burndown
 
 ![Sprint II burndown](burndown-sprint-2.png)
+
+The Jira chart shows 20 original story points and zero remaining at the end of December 11. All seven sprint stories are marked Done; SK-65 was added without a story-point estimate. The chart reflects work being closed in batches near the end rather than a steady daily decrease. The original sprint goal still refers to synchronous communication because it predates the December 10 feedback.
+
+Project: https://github.com/seedkeepers-team1
+
+Jira: https://loganreddell.atlassian.net/browse/SK

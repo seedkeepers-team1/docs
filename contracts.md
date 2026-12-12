@@ -162,60 +162,58 @@ the producer, consumer or API implementations diverge.
 
 ## Sprint II
 
-The browser signs in through Edge at http://localhost:9000. Edge keeps the
-OAuth client in a Redis-backed session and relays the access token downstream.
-After OIDC login, GET /user returns the user and makes the XSRF-TOKEN cookie
-available. The browser sends that value in X-XSRF-TOKEN on each write.
+All browser requests use Edge on port 9000. Login is at `/oauth2/authorization/keycloak`. `GET /user` makes the XSRF-TOKEN cookie available; authenticated writes send its value as the X-XSRF-TOKEN header.
 
-| Edge endpoint | Downstream endpoint | Role | Success |
-|---|---|---|---|
-| `GET /catalog/lots` | `GET /lots` | Member or librarian | 200, available lots, excluding zero stock. |
-| `POST /catalog/lots` | `POST /lots` | Librarian | 201, new `id`, `variety`, `packets` and `version`. |
-| `POST /transaction/orders` | `POST /orders` | Member | 201 on first confirmation, 200 on confirmed replay. |
-| `GET /transaction/orders` | `GET /orders` | Member | 200, caller's orders. |
-| `GET /transaction/orders/{orderId}` | `GET /orders/{orderId}` | Member | 200 for caller's order, 404 otherwise. |
-| `GET /catalog/whoami`, `/transaction/whoami`, `/germination/whoami` | `GET /whoami` | Authenticated | 200 with downstream service, username, roles. |
-| `GET /user` | Edge only | Signed-in user | 200, profile and `XSRF-TOKEN` cookie. |
-| Private only | `POST /internal/lots/{lotId}/allocations` | Member JWT relayed by Transaction | 200 with receipt. |
+| Method and Edge path | Required role | Success |
+|---|---|---|
+| GET /user | Authenticated | 200 |
+| GET /catalog/lots | Member or librarian | 200, lots with positive stock |
+| POST /catalog/lots | Librarian | 201, created lot |
+| POST /transaction/orders | Member | 202 PENDING for a new order; 200 for an identical replay |
+| GET /transaction/orders | Member | 200, caller's orders |
+| GET /transaction/orders/{orderId} | Order owner | 200 |
+| GET /catalog/whoami | Authenticated | 200 |
+| GET /transaction/whoami | Authenticated | 200 |
+| GET /germination/whoami | Authenticated | 200 |
 
-### Catalog intake
+### Lot registration
 
-A librarian posts a nonblank variety (up to 255 characters) and a positive
-integer packet count. Example request:
+The body contains a nonblank `variety` (maximum 255 characters) and positive integer `packets`. Catalog returns `id`, `variety`, `packets` and `version`.
 
 ```json
 {"variety":"Demo tomato","packets":5}
 ```
 
-### Purchase and inventory
+### Purchase orders
 
-A member posts a positive lot ID, positive whole packet count, nonblank
-growing plan (up to 1000 characters), and a client-generated UUID.
-A single purchase attempt keeps that UUID and body across retries.
+The body contains a client-generated UUID `orderId`, positive integer `lotId`, positive integer `packets`, and nonblank `growingPlan` (maximum 1000 characters). The member identity is obtained from the JWT subject.
 
 ```json
-{"orderId":"c2035230-122c-4b02-90ee-3a7d38cac6f1","lotId":42,"packets":2,"growingPlan":"Home garden"}
+{"orderId":"c2035230-122c-4b02-90ee-3a7d38cac6f1","lotId":4,"packets":2,"growingPlan":"Home garden"}
 ```
 
-The order response contains orderId, memberId (the JWT subject), lotId,
-packets, growingPlan, status, failureCode, createdAt, and updatedAt.
+Transaction saves the new order as PENDING and returns HTTP 202. After Catalog processes the allocation event, the order becomes CONFIRMED or REJECTED. The response includes `orderId`, `memberId`, `lotId`, `packets`, `growingPlan`, `status`, `failureCode`, `createdAt` and `updatedAt`.
 
-Transaction calls Catalog's POST /internal/lots/{lotId}/allocations
-with the member JWT and the orderId and packets in the JSON body.
-The receipt contains orderId, lotId, memberId, packets, and allocatedAt.
-Catalog atomically validates and decrements stock before returning the receipt.
-Transaction confirms the purchase with the same UUID.
+An identical replay returns HTTP 200 and republishes an event only if the order remains pending. Reusing an order ID for different details or a different member returns 409. Invalid input returns 400, unauthenticated requests return 401, wrong roles or missing CSRF protection return 403, and requests for another member's order return 404. Rate limiting can return 429. Insufficient stock, unknown lots and allocation conflicts produce REJECTED orders with the corresponding failure codes (`INSUFFICIENT_STOCK`, `LOT_NOT_FOUND`, `ALLOCATION_CONFLICT`). The former internal HTTP allocation endpoint is removed.
 
-Validation returns 400. Anonymous protected reads return 401.
-Wrong role or missing CSRF on an authenticated write returns 403.
-A missing lot returns 404 with LOT_NOT_FOUND. Insufficient stock returns
-409 with INSUFFICIENT_STOCK. Both durable rejections persist REJECTED.
-An order ID with different contents returns 409. An ambiguous upstream failure
-returns 503 and leaves PENDING. Retry the exact request with the same UUID.
-The first successful confirmation returns 201. A confirmed replay returns 200.
-A rejected replay returns its stored rejection. A request for another member's
-order returns 404.
+### RabbitMQ event contracts
 
-Catalog's internal allocation path is unreachable via Edge. The old
-Catalog reservation endpoint is retired. Sprint I's event names and prior
-history remain documented above.
+| Event | Producer | Output binding | Destination | Consumer group | Input binding |
+|---|---|---|---|---|---|
+| OrderPlaced | Transaction | orderPlaced-out-0 | order-placed | catalog-service | orderPlaced-in-0 |
+| StockAllocated | Catalog | stockAllocated-out-0 | stock-allocated | transaction-service | stockAllocated-in-0 |
+| StockRejected | Catalog | stockRejected-out-0 | stock-rejected | transaction-service | stockRejected-in-0 |
+
+Messages use JSON. The durable queues are `order-placed.catalog-service`, `stock-allocated.transaction-service` and `stock-rejected.transaction-service`.
+
+- OrderPlaced: `eventId`, `orderId`, `memberId`, `lotId`, `packets`, `placedAt`.
+- StockAllocated: `eventId`, `orderId`, `lotId`, `packets`, `allocatedAt`.
+- StockRejected: `eventId`, `orderId`, `lotId`, `reason`, `rejectedAt`.
+
+Event IDs and order IDs are UUIDs, lot IDs are integers, member IDs are JWT subject strings, packet counts are positive integers, and timestamps are ISO-8601 instants. Each service keeps its own event records.
+
+### Consistency and limitations
+
+Transaction publishes OrderPlaced after the local commit. Catalog allocates stock in a local transaction using a conditional decrement and an allocation receipt keyed by order ID. Catalog publishes the outcome after that allocation transaction returns; the result consumers update pending orders and track processed event IDs. Duplicate delivery and repeated order IDs do not decrement stock twice. Stock cannot become negative.
+
+Broker publication and database commits are separate operations. A failed publication can leave an order pending; a retry using the same UUID and request can publish again. There is no transactional outbox or guarantee of exactly-once delivery. Sprint I event contracts above are retained as historical documentation, rather than the current purchase path.
